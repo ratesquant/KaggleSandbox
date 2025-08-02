@@ -2,7 +2,7 @@
 .libPaths()[1] #path to the packages
 update.packages(.libPaths()[1]) #update all packages
 
-filename = file.path(Sys.getenv("HOME"), 'source/installed_packages_45.rda')
+filename = file.path(Sys.getenv("HOME"), 'installed_packages_422.rda')
 #filename = file.path(Sys.getenv("HOME"), 'source/installed_packages.rda')
 
 # run in previous R version
@@ -21,7 +21,7 @@ for (pkg in missing_packages) install.packages(pkg)
 
 
 #essential 
-essential_packages = setdiff(c('data.table', 'forecast','stringi','stringr',
+essential_packages = setdiff(c('data.table', 'forecast','stringi','stringr', 'lightgbm',
                        'ggplot2','wesanderson','gridExtra','corrplot',
                        'Hmisc','reshape2','zoo','xgboost','dplyr','plyr','reshape2',
                        'microbenchmark','e1071','forcats','lubridate','car',

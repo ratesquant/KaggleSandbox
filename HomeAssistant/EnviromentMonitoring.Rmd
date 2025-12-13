@@ -16,6 +16,7 @@ library(plyr)
 library(stringi)
 library(lubridate)
 library(plotly)
+library(zoo)
 
 temp_c2f <- function(temp_c) {  temp_c * 1.8 + 32 }
 ```
@@ -50,7 +51,17 @@ my_query = 'from(bucket: "home_assistant")
           |> filter(fn: (r) => r["source"] == "HA")
           |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)
           |> yield(name: "mean")'
+
+my_query = 'from(bucket: "home_assistant")
+          |> range(start: -90d)
+          |> filter(fn: (r) => r["_measurement"] == "°C")
+          |> filter(fn: (r) => r["_field"] == "value")
+          |> filter(fn: (r) => r["source"] == "HA")
+          |> filter(fn: (r) => r["domain"] == "sensor")
+          |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)
+          |> yield(name: "mean")'
 tables <- client$query(stri_replace_all(my_query, '', fixed = '\n'))
+
 
 #X = read.table(readLines(file.csv, warn = FALSE),header=TRUE,sep=”,”)
 #X = read.table(readLines(file.choose(), warn = FALSE),header=TRUE,sep=”,”)
@@ -67,13 +78,47 @@ df_s = rbindlist(tables[str_values], fill=TRUE)
 
 names(df) <- make.names(names(df))
 
+
 df[order(time), dt := difftime(time, shift(time), units = 'mins'), by = .(entity_id,X_field)]
 df[order(time), dv := X_value - shift(X_value), by = .(entity_id,X_field)]
+df[order(time), value := na.locf(X_value), by =.(entity_id, X_field) ]
+
+#All sensors 
+ggplot(df[X_field == 'value'], aes(time, temp_c2f(value), group = friendly_name, color = friendly_name)) + geom_step() + geom_point() + facet_wrap(~friendly_name)
+ggplot(df[X_field == 'value'], aes(time, temp_c2f(value), group = entity_id, color = entity_id)) + geom_step() + geom_point() + facet_wrap(~entity_id)
+
+df[entity_id == 'lumi_lumi_weather_bff2ef07_temperature', entity_id := 'lumi_attic']
+df[entity_id == 'lumi_lumi_weather_ccbfeb07_temperature', entity_id := 'lumi_bedroom']
+df[entity_id == 'lumi_lumi_weather_temperature', entity_id := 'lumi_outside']
+
+my_entity  = c('garage_temperature', 'temp_outside_temperature', 'temp_bedroom_temperature', 'temp_media_temperature', 
+               'lumi_attic', 'lumi_bedroom', 'lumi_outside')
+
+ggplot(df[X_field == 'value' & entity_id  %in% my_entity], aes(time, value, group = entity_id, color = entity_id)) + geom_step() + facet_wrap(~entity_id) + theme_light()
 
 
-ggplotly( ggplot(df[X_field == 'value'], aes(time, temp_c2f(X_value), group = friendly_name, color = friendly_name)) + geom_step() + geom_point() )
-ggplotly( ggplot(df[X_field == 'value'], aes(time, X_value, group = friendly_name, color = friendly_name)) + geom_step() + geom_point() )
-ggplot(df[X_field == 'value'], aes(time, X_value, group = friendly_name, color = friendly_name)) + geom_step() + geom_point()
+ggplotly( ggplot(df[X_field == 'value'], aes(time, temp_c2f(value), group = friendly_name, color = friendly_name)) + geom_step() + geom_point() )
+ggplotly( ggplot(df[X_field == 'value'], aes(time, value, group = friendly_name, color = friendly_name)) + geom_step() + geom_point() )
+ggplot(df[X_field == 'value'], aes(time, value, group = friendly_name, color = friendly_name)) + geom_step() + geom_point()
+
+
+#analysis 
+df_c = dcast(df[,.(time, entity_id, value)], time ~ entity_id, value.var = 'value')
+df_m = melt(df_c, id.vars = 'time')
+df_m[order(time), value := na.locf(value, na.rm = FALSE), by =.(variable) ]
+df_c = dcast(df_m, time ~ variable, value.var = 'value')
+
+ggplot(df[X_field == 'value' & entity_id  %in% c('temp_outside_temperature', 'temp_bedroom_temperature', 'lumi_attic')], aes(time, temp_c2f(value), group = entity_id, color = entity_id)) + geom_step() + theme_light()
+
+ggplot(df_c, aes(time, temp_c2f(temp_outside_temperature) - temp_c2f(temp_bedroom_temperature), color = time > '2025-07-31' )) + geom_line()
+
+ggplot(df_c, aes(temp_outside_temperature, temp_bedroom_temperature, color = time > '2025-07-31' )) + geom_point()
+
+ggplot(df_c, aes(temp_outside_temperature, lumi_attic)) + geom_point()
+ggplot(df_c, aes(temp_bedroom_temperature, lumi_bedroom)) + geom_point()
+
+ggplot(df_c, aes(temp_c2f(temp_outside_temperature),temp_c2f(temp_bedroom_temperature), color = time > '2025-07-31' )) + geom_point()
+ggplot(df_c, aes(temp_c2f(temp_bedroom_temperature), temp_c2f(temp_outside_temperature) )) + geom_point()
 
 ```
 

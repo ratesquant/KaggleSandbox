@@ -1,0 +1,149 @@
+---
+title: "Polymarket"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(data.table)
+library(ggplot2)
+library(forcats)
+library(zoo)
+library(lubridate)
+library(plyr)
+library(gridExtra)
+library(jsonlite)
+
+
+working_folder = 'D:/Github/KaggleSandbox/'
+#working_folder = file.path(Sys.getenv("HOME"), 'source/github/KaggleSandbox/')
+source(file.path(working_folder, 'Utils/common.R'))
+```
+
+## Load Data
+
+```{r load Data}
+# ---- read NDJSON file ----
+# Each line in the file is a separate JSON object
+json_lines <- readLines(file.path(working_folder, "Polymarket/data/test.json"))
+
+#for(i in 1:length(json_lines)){
+#  print(i)
+#  a = jsonlite::fromJSON(json_lines[i])
+#}
+
+# Parse each line into a list
+records_list <- lapply(json_lines, jsonlite::fromJSON, simplifyVector = TRUE)
+
+# Convert to data.table
+dt <- rbindlist(
+  lapply(records_list, function(x) {
+    # price_changes is an array → expand into individual rows
+    pc <- as.data.table(x$price_changes)
+    
+    # Add the parent-level fields
+    pc[, market := x$market]
+    pc[, timestamp := x$timestamp]
+    pc[, event_type := x$event_type]
+    
+    return(pc)
+  }),
+  fill = TRUE
+)
+#market
+#0xeaadb1692721b14c2093b98254707bcbde75ff4f1c0e3d6551cceb2b0cdd6cad
+dt=dt[!is.na(asset_id),]
+   
+dt[, time:= as.POSIXct(as.numeric(timestamp) / 1000, origin = "1970-01-01", tz = "UTC")]
+
+cols_to_convert = c('price', 'size', 'best_bid', 'best_ask')
+dt[, (cols_to_convert) := lapply(.SD, as.numeric), .SDcols = cols_to_convert]
+
+dt_map = dt[,.(.N), by =.(asset_id)]
+dt_map[, id := LETTERS[1:.N]]
+
+dt[dt_map, id := i.id, on =.(asset_id)]
+dt[, asset_id := NULL]
+dt[, market  := NULL]
+
+```
+
+```{r show_data}
+dt_agg = dt[, .(price = sum(price), .N), by =.(timestamp)]
+dt_agg[, time:= as.POSIXct(as.numeric(timestamp) / 1000, origin = "1970-01-01", tz = "UTC")]
+
+dt_c = dcast(dt, timestamp ~ id, value.var = c('best_bid', 'best_ask', 'price', 'size'), fun.aggregate = mean)
+dt_c[, time := as.POSIXct(as.numeric(timestamp) / 1000, origin = "1970-01-01", tz = "UTC")]
+
+ggplot(dt_agg[N==2], aes(time, price)) + geom_line()
+
+ggplot(dt, aes(time, price)) + geom_point() + facet_wrap(~id)
+ggplot(dt, aes(time, size)) + geom_point() + facet_wrap(~id)
+
+ggplot(dt, aes(time, best_ask)) + geom_point() + facet_wrap(~id)
+
+ggplot(dt_c) + geom_point(aes(time, price_A, color = 'price_A')) + geom_point(aes(time, best_ask_A, color = 'best_ask_A')) + geom_point(aes(time, best_bid_A, color = 'best_bid_A'))
+ggplot(dt_c) + geom_point(aes(time, price_B, color = 'price_B')) + geom_point(aes(time, best_ask_B, color = 'best_ask_B')) + geom_point(aes(time, best_bid_B, color = 'best_bid_B'))
+
+ggplot(dt_c) + geom_point(aes(price_A, 1-price_B)) + geom_abline(slope = 1, linetype = 'dashed')
+  
+ggplot(dt_c) + 
+  geom_line(aes(time, 1-best_ask_B, color = '1-best_ask_B')) + geom_line(aes(time, 1-best_bid_B, color = '1-best_bid_B')) + 
+  geom_line(aes(time, best_ask_A, color = 'best_ask_A')) + geom_line(aes(time, best_bid_A, color = 'best_bid_A'))
+
+ggplot(dt_c) + geom_point(aes(time, price_A + price_B, color = 'price_A + price_B')) + geom_point(aes(time, best_ask_A + best_ask_B, color = 'best_ask_A + best_ask_B'))
+
+print(dt)
+```
+
+```{r get_hist_data}
+library(httr2)
+library(jsonlite)
+library(data.table)
+
+# 1. Inputs
+base_url <- "https://clob.polymarket.com/prices-history"
+
+token_id <- "1765245279738"
+interval <- "max"     # options: 1m, 1w, 1d, 6h, 1h, max
+fidelity <- 10        # minutes
+
+
+# 2. Make the request
+resp <- request(base_url) |>
+  req_url_query(
+    market   = token_id,
+    interval = interval,
+    fidelity = fidelity
+  ) |>
+  req_perform()
+
+cat("Request URL:", resp$url, "\n")
+
+json <- resp |>
+  resp_body_json(simplifyVector = TRUE)
+
+
+# 3. Extract history list
+history <- json$history
+
+# 4. Convert to data.table
+dt <- as.data.table(history)
+
+# Convert timestamp (seconds since epoch)
+dt[, timestamp := as.POSIXct(t, origin = "1970-01-01", tz = "UTC")]
+
+# Copy price column
+dt[, price := p]
+
+# Keep only timestamp + price
+dt <- dt[, .(timestamp, price)][order(timestamp)]
+
+
+# 5. Preview
+print(head(dt))
+
+```

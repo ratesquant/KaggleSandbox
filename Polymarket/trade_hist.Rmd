@@ -1,0 +1,94 @@
+---
+title: "Polypath"
+output: html_document
+date: "2025-12-14"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(data.table)
+library(ggplot2)
+library(forcats)
+library(zoo)
+library(lubridate)
+library(plyr)
+library(gridExtra)
+library(jsonlite)
+
+working_folder = 'D:/Github/KaggleSandbox/'
+#working_folder = file.path(Sys.getenv("HOME"), 'source/github/KaggleSandbox/')
+source(file.path(working_folder, 'Utils/common.R'))
+```
+
+## R Markdown
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+```{r pressure, echo=FALSE}
+model_price<-function(x, sigma, t){
+  return( pnorm(x, sd = sigma * sqrt(t)) )
+}
+
+ewma <- function(x, period = 3){
+  alpha = exp(log(0.5)/period )
+  
+  x_ewma = rep(2, length(x))
+  
+  for(i in 2:length(x)){
+    if(!is.na(x[i])){
+      x_ewma[i] = alpha * x_ewma[i-1] + x[i] * (1-alpha)
+    }else{
+      x_ewma[i] = x_ewma[i-1]
+    }
+  }
+  return (x_ewma)
+}
+
+implied_vol <- function(x, price, t){
+  vol = 2.5
+  try(vol <- uniroot(function(sigma) model_price(x, sigma, t) - price, lower = 0, upper = 10)$root, silent = TRUE)
+  return(vol)
+}
+implied_vol_v <- Vectorize(implied_vol, vectorize.args = c('x', 'price', 't'))
+
+df <- fread(file.path(working_folder, "Polymarket/data/combined_trades2025-12-14_00-29-28.txt"))
+#df <- fread(file.path(working_folder, "Polymarket/data/combined_trades2025-12-13_22-44-27.txt"))
+df[, t := as.numeric(market_end_date - btc_time )]
+df = df[btc_time >= market_start_date & btc_time <= market_end_date]
+starting_level = df$btc_price[1] 
+
+df[, vol := implied_vol_v(btc_price - starting_level, A_ask, t)]
+df[, vol_ewma := ewma(vol, 10)]
+df[, A_ask_model := model_price(btc_price - starting_level, vol_ewma, t)]
+df[order(btc_time), A_ask_change := A_ask  -shift(A_ask, 10)]
+ggplot(df, aes(A_ask_model - A_ask, A_ask_change )) + geom_point()
+summary(lm(A_ask_change ~ I(A_ask_model - A_ask), df))
+
+ggplot(df, aes(btc_time, vol)) + geom_line() + geom_line(aes(btc_time, vol_ewma), color = 'red')
+ggplot(df, aes(btc_time, A_ask )) + geom_line() + geom_line(aes(btc_time, A_ask_model), color = 'red')
+
+ggplot(df, aes(A_ask, btc_price-starting_level)) + geom_point()
+ggplot(df, aes(A_ask_model, btc_price-starting_level)) + geom_point()
+ggplot(df, aes(btc_time, btc_price-starting_level)) + geom_line()
+ggplot(df, aes(btc_time, A_ask )) + geom_line()
+ggplot(df, aes(btc_time, B_ask )) + geom_line()
+
+ggplot(df, aes(btc_price, B_ask )) + geom_point()
+
+p1 = ggplot(df, aes(btc_time, btc_price-starting_level)) + geom_line()
+p2 = ggplot(df, aes(btc_time, vol)) + geom_line() + geom_line(aes(btc_time, vol_ewma), color = 'red')
+p3 = ggplot(df, aes(btc_time, A_ask )) + geom_line() + geom_line(aes(btc_time, A_ask_model), color = 'red', alpha = 0.6)
+grid.arrange(p1, p2, p3, nrow = 3)
+
+
+
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.

@@ -31,6 +31,10 @@ model_price<-function(x, sigma, t){
   return( pnorm(x, sd = sigma * sqrt(t)) )
 }
 
+model_price_t<-function(x, sigma, t, dof = 3){
+  return( pt(x / (sigma * sqrt(t)), df = dof ))
+}
+
 ewma <- function(x, period = 3){
   alpha = exp(log(0.5)/period )
   
@@ -61,7 +65,23 @@ implied_vol <- function(x, price, t){
         try(vol <- uniroot(function(sigma) model_price(x, sigma, t) - price, lower = 0, upper = max_vol)$root, silent = TRUE) 
       } 
   return(vol)
+}
+
+implied_vol_t <- function(x, price, t, dof = 3){
+  vol = as.numeric(NA)
   
+  max_vol = 10 
+  max_vol_price = model_price_t(x, max_vol, t, dof) 
+  
+  if (x > 0 & max_vol_price > price){ 
+    return (max_vol) 
+    }
+  else if (x < 0 & max_vol_price < price){ 
+    return (max_vol) 
+    } else{ 
+        try(vol <- uniroot(function(sigma) model_price_t(x, sigma, t, dof) - price, lower = 0, upper = max_vol)$root, silent = TRUE) 
+      } 
+  return(vol)
 }
 
 implied_vol_fast <- function(x, price, t, sigma0 = 2.5) {
@@ -95,6 +115,16 @@ implied_vol_v <- function(x, price, t) {
   }
   out
 }
+
+implied_vol_tv <- function(x, price, t, dof) {
+  n <- length(price)
+  out <- numeric(n)
+  for (i in seq_len(n)) {
+    out[i] <- implied_vol_t(x[i], price[i], t[i], dof)
+  }
+  out
+}
+
 #implied_vol_v <- Vectorize(implied_vol, vectorize.args = c('x', 'price', 't'))
 
 ```
@@ -151,7 +181,7 @@ ggplot(df[t>250 & t < 350], aes(t, A_ask )) + geom_line() + geom_line(aes(t, A_a
 
 ```{r one_market, echo=FALSE}
 
-trade_algo1 <- function(price_market, price_model,
+trade_algo1 <- function(price_market, price_model, price_total,
                         enter_margin = 0.05,
                         take_profit  = 0.05,
                         stop_loss    = 0.10) {
@@ -170,7 +200,7 @@ trade_algo1 <- function(price_market, price_model,
 
   for (i in seq_len(n)) {
     
-     if (is.na(price_model[i])) {
+     if (is.na(price_model[i]) || price_total[i] > 1.01 ) {
       trade[i] <- 0
       next
     }
@@ -223,7 +253,7 @@ trade_algo1 <- function(price_market, price_model,
 
 setorder(df, time)
 
-df[, trade := trade_algo1(A_ask, A_ask_model, enter_margin = 0.01, take_profit  = 0.02, stop_loss = 0.10)$trade]
+df[, trade := trade_algo1(A_ask, A_ask_model, A_ask + B_ask, enter_margin = 0.01, take_profit  = 0.02, stop_loss = 0.10)$trade]
 
 p1 = ggplot(df, aes(time, A_ask)) + geom_line()
 p2 = ggplot() + geom_line(data = df, aes(time, A_ask-A_ask_model)) + geom_point(data = df[trade > 0], aes(time, A_ask-A_ask_model), color = 'red') + geom_point(data = df[trade < 0], aes(time, A_ask-A_ask_model), color = 'blue')+ geom_hline(yintercept = c(0.05, -0.05), linetype = 'dashed')
@@ -245,7 +275,7 @@ my_grid <- expand.grid(
   KEEP.OUT.ATTRS = FALSE
 )
 
-grid_search <- function(price_market, price_model, grid) {
+grid_search <- function(price_market, price_model, price_total, grid) {
 
   results <- vector("list", nrow(grid))
 
@@ -256,6 +286,7 @@ grid_search <- function(price_market, price_model, grid) {
     res <- trade_algo1(
       price_market = price_market,
       price_model  = price_model,
+      price_total  = price_total,
       enter_margin = p$enter_margin,
       take_profit  = p$take_profit,
       stop_loss    = p$stop_loss
@@ -270,6 +301,7 @@ grid_search <- function(price_market, price_model, grid) {
 gs <- grid_search(
   price_market = df$A_ask,
   price_model  = df$A_ask_model,
+  price_total  = df$A_ask + df$B_ask,
   grid = my_grid
 )
 gs[order(-gs$pnl), ][1:10, ]
@@ -288,7 +320,7 @@ combined_filename = file.path(working_folder, "Polymarket/all.csv.gz")
 if(!file.exists(combined_filename)) {
   all_files = list.files(file.path(working_folder, "Polymarket/data1/"), full.names = TRUE)
   
-  df_all = foreach(my_file = all_files[1:3], .combine = rbind) %do% {
+  df_all = foreach(my_file = all_files, .combine = rbind) %do% {
     df_temp <- fread(my_file)
     names(df_temp) <- c('time_ticks', 'btc_price', 'market_start_date', 'market_end_date', 'A_ask','B_ask', 'A_bid', 'B_bid')
     df_temp[, filename:= basename(my_file)]
@@ -298,11 +330,14 @@ if(!file.exists(combined_filename)) {
   df_all = df_all[time_ticks>0 & !is.na(btc_price) & !is.na(A_ask)]
   df_all[, time := as_datetime(as.POSIXct(time_ticks/1000, origin = "1970-01-01", tz = "UTC"), tz = "UTC")]
   df_all[, t := as.numeric(market_end_date - time )]
-  df_all = df_all[t>=0]
+  df_all = df_all[t>=0 & time >= market_start_date]
+  df_all <- unique(df_all, by = c( 'time_ticks','btc_price','market_start_date','market_end_date','A_ask','B_ask','A_bid','B_bid', 'filename'))
   setorder(df_all, filename, time)
   
-  df_all[, starting_level:= btc_price[1], by =.(filename) ]
-  df_all[, vol := implied_vol_v(btc_price - starting_level, A_ask, t)]
+  df_all[, starting_level := btc_price[1], by=.(filename)]
+  df_all[, vol := implied_vol_v(btc_price - starting_level, pmax(0.001,pmin(0.999, A_ask)), t), by =.(filename)]
+  
+  #system.time(df_all[, vol := implied_vol_v(btc_price - starting_level, A_ask, t), by =.(filename)])
   
   fwrite(df_all, combined_filename)
 }else
@@ -320,21 +355,104 @@ ggplot(df_all) + geom_line(aes(t, vol)) + geom_line(aes(t, vol_ewma), color =  '
 ggplot(df_all, aes(t, btc_price - starting_level, group = filename)) + geom_line() + facet_wrap(~filename)
 ggplot(df_all) + geom_line(aes(t, A_ask_model), color = 'red') + geom_line(aes(t, A_ask)) + facet_wrap(~filename)
 
-df_all[filename == 'combined_trades2025-12-20_11-14-53.txt']
+df_all[,.(.N), by =.(filename)]
+
+#df_all[filename == 'combined_trades2025-12-20_11-14-53.txt']
+```
+
+## Model price
+
+```{r model_price, echo=FALSE}
+
+df_all[, vol_ewma := ewma(vol, 50)]
+df_all[, A_ask_model := model_price(btc_price - starting_level, vol_ewma, t)]
+df_all[order(time), A_ask_change := A_ask  -shift(A_ask, 10), by =.(filename)]
+
+ggplot(df_all[t==500]) + geom_point(aes(btc_price - starting_level, A_ask))
+
+
+ggplot( df_all[vol<10,.(.N, vol = mean(vol, na.rm = TRUE)), by =.(t)], aes(t, vol)) + geom_line()
+
+plot_profile(df_all$vol, df_all$vol, (df_all$btc_price - df_all$starting_level)/sqrt(df_all$t+0.1), bucket_count = 20)
+
+index = sample.int(nrow(df_all), 5000)
+
+ggplot(df_all[index]) + geom_point(aes(A_ask_model, A_ask))
+ggplot(df_all[index]) + geom_point(aes(t, vol))
+ggplot(df_all[index]) + geom_point(aes(btc_price - starting_level, vol))
+ggplot(df_all[index][vol<10]) + geom_point(aes((btc_price - starting_level)/sqrt(t), vol), alpha = 0.4)
+
+ggplot(df_all[index][vol<10]) + geom_point(aes((btc_price - starting_level)/sqrt(t), A_ask - A_ask_model), alpha = 0.4)
+ggplot(df_all[index][vol<10]) + geom_point(aes((btc_price - starting_level), A_ask - A_ask_model), alpha = 0.4)
+
+ggplot(df_all[index]) + geom_point(aes((btc_price - starting_level)/sqrt(t), qnorm(A_ask)) )
+
+ggplot(df_all[index]) + geom_point(aes((btc_price - starting_level)/sqrt(t), qt(A_ask, df= 3)), alpha = 0.3 )
+
+#fit distribution
+df_fit = df_all[index, .(t, x = (btc_price - starting_level)/sqrt(t), A_ask, check=A_ask + B_ask) ][check<=1.02 & t > 10]
+df_fit[, q:= qt(pmax(0.001,pmin(0.999, A_ask)), df= 5)]
+#df_fit[, q:= qnorm(pmax(0.001,pmin(0.999, A_ask)))]
+summary( lm(x ~ q, data = df_fit) )
+
+
+ggplot(df_all[t == 500]) + geom_point(aes(btc_price - starting_level, vol))
+
+df_all[t == 500 & btc_price - starting_level > 500]
+
+ggplot(df_all[t==500]) + geom_point(aes(btc_price - starting_level, A_ask))
+ggplot(df_all[t==500]) + geom_point(aes((btc_price - starting_level), A_ask))
+ggplot(df_all[t==500]) + geom_point(aes(btc_price - starting_level, vol))
+
+ggplot(df_all[t==500]) + geom_point(aes(btc_price - starting_level, qnorm(A_ask)))
+ggplot(df_all[t==500]) + geom_point(aes(btc_price - starting_level, qt(A_ask, df = 4)))
+
+ggplot(df_all[t>100 & t < 200]) + geom_point(aes(btc_price - starting_level, vol))
+
+df_all[t>100 & t < 200 & vol == 0]
+implied_vol_v(89741.74 - 89156.66, 0.999, 500)
+implied_vol_v(88207.43 - 88126.04, 1, 185)
+implied_vol_v(88207.43 - 88126.04, 0.999, 185)
+
+
+#Bid + Ask
+ggplot(df_all) + stat_ecdf(aes(A_ask + B_ask)) + geom_vline(xintercept = c(1.0, 1.01, 1.05), linetype = 'dashed')
+df_all[, quantile(A_ask + B_ask, p = c(0.8, 0.9, 0.95)) ]
+
+
+#test t distrbution 
+index = sample.int(nrow(df_all), 5000)
+
+df_test = df_all[index]
+
+df_test[, vol   := implied_vol_v(btc_price - starting_level, pmax(0.001,pmin(0.999, A_ask)), t)]
+df_test[, vol_t := implied_vol_tv(btc_price - starting_level, pmax(0.001,pmin(0.999, A_ask)), t, dof = 3)]
+ 
+ggplot(df_test, aes(vol, vol_t)) + geom_point() + geom_abline(slope = 1, linetype = 'dashed')
+
+ggplot(df_test[vol<10]) + geom_point(aes( (btc_price - starting_level)/sqrt(t), vol   ))
+ggplot(df_test[vol<10]) + geom_point(aes( (btc_price - starting_level)/sqrt(t), vol_t ))
+
+plot_profile(df_test$vol, df_test$vol_t, (df_test$btc_price - df_test$starting_level)/sqrt(df_test$t+0.1), bucket_count = 20)
+plot_profile(df_test$vol, df_test$vol_t, df_test$t, bucket_count = 30)
+
+
 ```
 
 ## Grid search
 
 ```{r grid_search, echo=FALSE}
+# Best Parameters Found: vol_window = 131.3182	enter_margin = 0.2281767	take_profit = 0.03243224	stop_loss = 0.1000	Value = 0.1983273 
+
 #grid search
 my_grid <- expand.grid(
-  enter_margin = c(0.01, 0.02, 0.04, 0.06),
+  enter_margin = c(0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2, 0.22, 0.24, 0.26),
   take_profit  = c(0.01, 0.02, 0.04, 0.06, 0.08, 0.1),
-  stop_loss    = c(0.02, 0.05, 0.10, 0.20),
+  stop_loss    = c(0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.2),
   KEEP.OUT.ATTRS = FALSE
 )
 
-grid_search <- function(price_market, price_model, grid) {
+grid_search <- function(price_market, price_model, price_total, grid) {
 
   results <- vector("list", nrow(grid))
 
@@ -346,6 +464,7 @@ grid_search <- function(price_market, price_model, grid) {
     res <- trade_algo1(
       price_market = price_market,
       price_model  = price_model,
+      price_total  = price_total,
       enter_margin = p$enter_margin,
       take_profit  = p$take_profit,
       stop_loss    = p$stop_loss
@@ -364,18 +483,25 @@ grid_search <- function(price_market, price_model, grid) {
   rbindlist(results)
 }
 
-df_all[, vol_ewma := ewma(vol, 100)]
+df_all[, vol_ewma := ewma(vol, 131.3182), by =.(filename)]
 df_all[, A_ask_model := model_price(btc_price - starting_level, vol_ewma, t)]
 
-gs_by_day <- df_all[, grid_search(A_ask, A_ask_model, my_grid), by = filename  ]
-gs_by_day[,.(min(pnl), mean(pnl)), by =.(enter_margin, take_profit, stop_loss)][order( V2)]
+gs_by_day <- df_all[, grid_search(A_ask, A_ask_model,A_ask + B_ask, my_grid), by = filename  ]
+df_sum = gs_by_day[,.(pnl_min = min(pnl), pnl_mean = mean(pnl), score = (mean(pnl) - 0.01*mean(n_trades)) / sd(pnl),n_trades=mean(n_trades)), by =.(enter_margin, take_profit, stop_loss)]
 
-#    enter_margin = 0.01        take_profit=0.02      stop_loss=0.05
-gs_by_day[order(-gs_by_day$pnl), ][1:10, ] #2.59
+ggplot(df_sum, aes(factor(enter_margin), score)) + geom_point() + geom_boxplot()
+ggplot(df_sum, aes(factor(take_profit), score)) + geom_point() + geom_boxplot() + geom_hline(yintercept = 0, linetype = 'dashed')
+ggplot(df_sum, aes(factor(stop_loss), score)) + geom_point() + geom_boxplot() + geom_hline(yintercept = 0, linetype = 'dashed')
 
-ggplot(gs_by_day, aes(enter_margin, pnl)) + geom_point()
-ggplot(gs_by_day, aes(factor(stop_loss), pnl)) + geom_point() + geom_boxplot()
-ggplot(gs_by_day, aes(factor(take_profit),  pnl)) + geom_point() + geom_boxplot()
+
+ggplot(df_sum, aes(factor(enter_margin), n_trades)) + geom_point()+ geom_boxplot()
+ggplot(df_sum, aes(factor(enter_margin), pnl_mean)) + geom_point() + geom_boxplot()
+ggplot(df_sum, aes(factor(take_profit), pnl_mean)) + geom_point() + geom_boxplot()
+ggplot(df_sum, aes(factor(stop_loss), pnl_mean)) + geom_point() + geom_boxplot()
+df_sum[order(pnl_mean)]
+
+#    enter_margin = 0.12        take_profit=0.02      stop_loss=0.05
+gs_by_day[order(-gs_by_day$pnl), ][1:20, ] #2.59
 
 ggplot(gs_by_day, aes(n_trades,  pnl)) + geom_point()
 ggplot(gs_by_day, aes(max_drawdown,  pnl)) + geom_point()
@@ -385,5 +511,93 @@ ggplot(gs_by_day, aes(max_drawdown,  pnl)) + geom_point()
 #model_price(88152.14 - 88152.14, 100, 902)
 #implied_vol_v(88152.14 - 88152.14, 0.48, 902)
 
+#df_all[filename == 'combined_trades2025-12-20_11-44-53.txt', trade_algo1(A_ask, A_ask_model, enter_margin = 0.02, take_profit = 0.08, stop_loss = 0.20)[-1]]
+
+#half_life  optimizer 50 seems to be the best
+half_life = seq(1, 200, 10)
+
+df_ewma = ldply(half_life, function(hl){
+  
+  df_all[, vol_ewma := ewma(vol, hl), by =.(filename)]
+  df_all[, A_ask_model := model_price(btc_price - starting_level, vol_ewma, t)]
+  
+  res = df_all[, trade_algo1(A_ask, A_ask_model, enter_margin = 0.2336944, take_profit = 0.0100, stop_loss = 0.2931336)[-1], by = filename  ]
+  res$hl = hl
+  return (res)
+})
+setDT(df_ewma)
+
+ggplot(df_ewma[, .(pnl_info = (mean(pnl) - 0.01*mean(n_trades))/sd(pnl), sd(pnl), .N), by =.(hl)], aes(hl, pnl_info)) + geom_point() + geom_line()
+
+#%%%%%  ------ Bayesian optimization -------------------------
+library(rBayesianOptimization)
+bo_objective <- function(vol_window, enter_margin, take_profit, stop_loss) {
+  
+  df_all[, vol_ewma := ewma(vol, vol_window), by =.(filename)]
+  df_all[, A_ask_model := model_price(btc_price - starting_level, vol_ewma, t)]
+  
+  res = df_all[, trade_algo1(A_ask, A_ask_model, enter_margin = enter_margin, take_profit = take_profit, stop_loss = stop_loss)[-1], by = filename  ]
+  
+  # Risk-adjusted score (tweak weights!)
+  score <- (mean(res$pnl) - 0.01 * mean(res$n_trades)) /sd(res$pnl) #- 0.0 * res$max_drawdown -    0.01 * res$n_trades
+  list(
+    Score = score,
+    pnl = mean(res$pnl),
+    n_trades = mean(res$n_trades)
+  )
+}
+bounds <- list(
+  vol_window   = c(50, 150),
+  enter_margin = c(0.1,  0.3),
+  take_profit  = c(0.01, 0.1),
+  stop_loss    = c(0.1,  0.3)
+)
+set.seed(123)
+
+bo_res <- BayesianOptimization(
+  FUN = bo_objective,
+  bounds = bounds,
+  init_points = 15,    # random exploration
+  n_iter = 20,         # guided optimization
+  acq = "ucb",         # acquisition function
+  kappa = 2.576,       # exploration/exploitation
+  verbose = TRUE
+)
+
+#% ------------- Test Strategy 
+
+df_all[, vol_ewma := ewma(vol, 131.3182), by =.(filename)]
+df_all[, A_ask_model := model_price(btc_price - starting_level, vol_ewma, t)]
+
+res = df_all[, trade_algo1(A_ask, A_ask_model, enter_margin = 0.2281767, take_profit = 0.03243224, stop_loss = 0.1000)[-1], by = filename  ]
+ggplot(res, aes(filename, pnl)) + geom_line() + geom_point()
+ggplot(res, aes(pnl)) + geom_histogram()
+ggplot(res, aes(n_trades)) + geom_histogram()
+ggplot(res, aes(n_trades, pnl)) + geom_point()
+
+(sum(res$pnl[res$pnl>0]) + sum(res$pnl[res$pnl<0]) )/ ( -sum(res$pnl[res$pnl<0]) )
+
+
+(mean(res$pnl) - 0.02*mean(res$n_trades)) / sd(res$pnl) # 0.1976145
+
+df_all[, trade:= trade_algo1(A_ask, A_ask_model, enter_margin =  0.2281767, take_profit = 0.03243224, stop_loss = 0.1000)[1], by = filename  ]
+
+sample_days = sample(unique(df_all$filename), 9)
+sample_days = c('combined_trades2025-12-22_00-14-53.txt')
+
+res[filename %in% sample_days]
+
+df_plot = df_all[filename %in% sample_days]
+ggplot() + 
+  geom_line(data = df_plot, aes(t, A_ask-A_ask_model)) + geom_point(data = df_plot[trade > 0], aes(t, A_ask-A_ask_model), color = 'red') + 
+  geom_point(data = df_plot[trade < 0], aes(t, A_ask-A_ask_model), color = 'blue')+ geom_hline(yintercept = c(0.2281767, -0.2281767), linetype = 'dashed') + facet_wrap(~filename)
+
+ggplot() + 
+  geom_line(data = df_plot[t<250], aes(t, A_ask)) + geom_point(data = df_plot[trade > 0], aes(t, A_ask), color = 'red') + 
+  geom_point(data = df_plot[trade < 0], aes(t, A_ask), color = 'blue')+  facet_wrap(~filename)
+
+df_all[filename %in% sample_days][trade != 0]
+
+#fwrite(df_all[filename %in% sample_days,c('time_ticks', 'btc_price', 'A_ask','B_ask', 'A_bid','B_bid', 'time', 't', 'starting_level','vol', 'vol_ewma', 'A_ask_model')], 'D:/Github/KaggleSandbox/Polymarket/trace.csv')
 ```
 

@@ -25,6 +25,8 @@ library(forcats)
 library(plotly)
 library(gridExtra)
 library(ggrepel)
+library(lightgbm)
+
 
 #remotes::install_local( r'{C:\Users\chirokov\Downloads\FITfileR-0.1.10.zip}' )
 working_folder = 'D:/Github/KaggleSandbox'
@@ -43,28 +45,61 @@ my_ewma <- function(x, a) {
 ```
 
 
+## Convert to CSV
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+https://github.com/grimbough/FITfileR
+```{r convert_to_csv}
+#first date with Assioma power: 2024-08-27
+fit_folder = file.path(working_folder, 'Zwift/garmin/')
+
+zwift_fit_files = list.files(fit_folder, pattern = '*.fit$', full.names = TRUE)
+zwift_fit_files_converted = list.files(fit_folder, pattern = '*.fit.csv$', full.names = TRUE)
+zwift_fit_files_converted = stri_replace_all(zwift_fit_files_converted, '', regex = '.csv$')
+zwift_fit_files_new = zwift_fit_files %!in_set% zwift_fit_files_converted
+
+print(zwift_fit_files_new)
+
+foreach(name = zwift_fit_files_new, .combine=rbind ) %do% {
+  print(name)
+   # Read all FIT records
+  recs <- records(readFitFile(name))
+ 
+  # Combine all record types into one data.table
+  df_temp <- rbindlist(recs, use.names = TRUE, fill = TRUE)
+
+  # Keep only the required columns
+  cols <- c("timestamp", "power", "heart_rate", "cadence")
+  df_temp <- df_temp[, ..cols]
+
+  
+  fwrite(df_temp, stri_join(name, ".csv"))
+}
+
+```
+
 ## Read file
 New power readings since 2024-08-27
 https://www.fitfileviewer.com/
 https://johnedevans.wordpress.com/2018/05/31/the-physics-of-zwift-cycling/
 
 ```{r load_data, fig.width = 12, fig.height = 6}
-fit_folder = file.path(working_folder, 'Zwift/new_power/')
+#fit_folder = file.path(working_folder, 'Zwift/new_power/')
+fit_folder = file.path(working_folder, 'Zwift/garmin/')
 
 zwift_files = list.files(fit_folder, pattern = glob2rx('*fit.csv'), full.names = TRUE)
 
 df = foreach(name = zwift_files, .combine=function(...) rbind(..., fill = TRUE, use.names = TRUE) ) %do% {
-  df_temp = fread(name, drop = c('position_lat', 'position_long'))
+  df_temp = fread(name)
   df_temp[, file := basename(name)]
   return(df_temp)
 }
 
-df = df[,.(timestamp, distance, heart_rate, altitude,  speed, power, cadence, file)]
+df = df[,.(timestamp, heart_rate, power, cadence, file)]
 
 df[order(timestamp), t:=seq(.N)-1, by = .(file)]
-df[, date :=as.Date(stri_sub(file, 1, to=10 ))]
+df[, date :=as.Date(timestamp)]
 
-
+ggplot(df) + geom_line( aes(t/60, power )) + geom_line( aes(t/60, heart_rate), color = 'red')  +facet_wrap(~file)
 ```
 
 ## HR Model
@@ -75,28 +110,23 @@ hr_max = 183
 
 df[heart_rate==0, heart_rate:=NA ]
 df[order(timestamp), heart_rate:=nafill(heart_rate, type="locf", fill=NA, nan=NA), by = .(file)]
-df[order(timestamp),power_5m_sd := frollapply(power, 5*60, sd, na.rm=TRUE), by = .(file)]
-df[order(timestamp),heart_rate_5m_sd := frollapply(heart_rate, 5*60, sd, na.rm=TRUE), by = .(file)]
 
-df[order(timestamp),power_5s_avg := frollmean(power, 5, na.rm=TRUE), by = .(file)]
-df[order(timestamp),power_1m_avg := frollmean(power, 1*60, na.rm=TRUE), by = .(file)]
-df[order(timestamp),power_3m_avg := frollmean(power, 3*60, na.rm=TRUE), by = .(file)]
-df[order(timestamp),power_5m_avg := frollmean(power, 5*60, na.rm=TRUE), by = .(file)]
-df[order(timestamp),power_10m_avg := frollmean(power, 10*60, na.rm=TRUE), by = .(file)]
-df[order(timestamp),power_20m_avg := frollmean(power, 20*60, na.rm=TRUE), by = .(file)]
-df[order(timestamp),power_30m_avg := frollmean(power, 30*60, na.rm=TRUE), by = .(file)]
-df[order(timestamp), power_70s_ewma := my_ewma(power, exp(-log(2)/ 70)), by =.(file)]
-df[order(timestamp), power_100s_ewma := ewma(power, exp(-log(2)/ 100)), by =.(file)]  
+df[order(timestamp), power_05s_ewma := my_ewma(power, exp(-log(2)/ 5)),      by =.(file)]
+df[order(timestamp), power_50s_ewma := my_ewma(power, exp(-log(2)/ 50)),      by =.(file)]
+df[order(timestamp), power_30m_ewma := my_ewma(power, exp(-log(2)/ (30*60))), by =.(file)]
+df[order(timestamp), power_05m_ewma := my_ewma(power, exp(-log(2)/ (5*60))), by =.(file)]  
+df[order(timestamp), power_50s_ewma_lag20  := shift(power_50s_ewma, 20), by = .(file)] #16min
+df[order(timestamp), power_05s_ewma_lag10  := shift(power_05s_ewma, 10), by = .(file)] #16min
 
-df[order(timestamp), cum_power := cumsum(1e-3*power), by =.(file)]  
+#power_avg_50s_lag20', 'power_avg_30m', 'power_avg_05s', 'power_avg_05m')
 
-df[,hr_eq := 145.5845
-  +   0.2547335 * pmax(0, power_100s_ewma -        168.9769) 
-  -    0.322672 * pmax(0,        212.8317 - power_100s_ewma) 
-  -  0.09903986 * pmax(0, power_100s_ewma -        212.8317) 
-  -  0.01809875 * pmax(0,         475.234 -       cum_power) 
-  + 0.004428587 * pmax(0,       cum_power -         475.234)   , by = .(file)]
+#summary(lm(heart_rate ~ power_50s_ewma_lag20 + power_30m_ewma + power_05m_ewma  +power_05s_ewma, df))
 
+df[,hr_eq := 8.168e+01  +  2.405e-01 * power_50s_ewma_lag20 + 4.366e-02  * power_30m_ewma        + 4.099e-02 * power_05m_ewma  + 3.123e-02  * power_05s_ewma, by = .(file)]
+df[!is.na(heart_rate) & !is.na(hr_eq), sqrt(mean((hr_eq - heart_rate)^2))] # 4.703844
+
+ggplot(df) + geom_line( aes(t/60, hr_eq ), color = 'red') + geom_line( aes(t/60, heart_rate), color = 'black')  +facet_wrap(~file)
+ggplot(df) + geom_line( aes(t/60, power_05m_ewma ), color = 'red') + geom_line( aes(t/60, heart_rate), color = 'black')  +facet_wrap(~file)
 
 ```
 
@@ -113,6 +143,7 @@ df[order(timestamp), hr_est := power_to_hr(power_50s_ewma), by =.(file)]
 
 summary(lm(heart_rate ~ power_50s_ewma, df[t > 120]))
 
+ggplot(df) + geom_line( aes(t/60, 0.7*power_50s_ewma )) + geom_line( aes(t/60, heart_rate), color = 'red')  +facet_wrap(~date)
 ggplot(df[date == '2024-12-28']) + geom_line( aes(t/60, 0.7*power_50s_ewma )) + geom_line( aes(t/60, heart_rate), color = 'red')
 ggplot(df[date == '2024-12-28']) + geom_line( aes(t/60, 0.6*power_10s_ewma )) + geom_line( aes(t/60, heart_rate), color = 'red')
 ggplot(df[date == '2024-12-28']) + geom_line( aes(t/60, hr_est )) + geom_line( aes(t/60, heart_rate), color = 'red')
@@ -154,12 +185,139 @@ plot_profile(df$hr_eq, df$heart_rate, df$cum_power/df$t, 50)
 
 ```
 
-## Including Plots
+## Power vs Heart rate
+720 or 960 seems to be the optimal
+```{r power_heart_rate, echo=FALSE}
+library(earth)
+#POWER VS HR
+#df[, power_avg   := rollmeanr(power, k = 60, na.pad = TRUE)]
+df[order(t), power_avg_01s   := my_ewma(power, exp(-log(2)/ 1)),  by = .(file)] #12min
+df[order(t), power_avg_02s   := my_ewma(power, exp(-log(2)/ 2)),  by = .(file)] #12min
+df[order(t), power_avg_03s   := my_ewma(power, exp(-log(2)/ 3)),  by = .(file)] #12min
+df[order(t), power_avg_05s   := my_ewma(power, exp(-log(2)/ 5)),  by = .(file)] #12min
+df[order(t), power_avg_10s   := my_ewma(power, exp(-log(2)/10)),  by = .(file)]
+df[order(t), power_avg_15s   := my_ewma(power, exp(-log(2)/15)),  by = .(file)] #12min
+df[order(t), power_avg_50s   := my_ewma(power, exp(-log(2)/50)),  by = .(file)] #12min
+df[order(t), power_avg_01m   := my_ewma(power, exp(-log(2)/60)),  by = .(file)] #12min
+df[order(t), power_avg_02m   := my_ewma(power, exp(-log(2)/120)), by = .(file)] #12min
+df[order(t), power_avg_03m   := my_ewma(power, exp(-log(2)/180)), by = .(file)] #12min
+df[order(t), power_avg_05m   := my_ewma(power, exp(-log(2)/300)), by =.(file)]  
+df[order(t), power_avg_12m   := my_ewma(power, exp(-log(2)/720)), by = .(file)] #12min
+df[order(t), power_avg_16m   := my_ewma(power, exp(-log(2)/960)), by = .(file)] #16min
+df[order(t), power_avg_30m   := my_ewma(power, exp(-log(2)/1800)), by = .(file)] #16min
+df[order(t), power_avg_45m   := my_ewma(power, exp(-log(2)/2700)), by = .(file)] #16min
+df[order(t), power_avg_50s_lag20  := shift(power_avg_50s, 20), by = .(file)] #16min
+df[order(t), power_avg_05s_lag20  := shift(power_avg_05s, 20), by = .(file)] #12min
 
-You can also embed plots, for example:
+df[!is.na(power_avg_50s_lag20) & !is.na(heart_rate), cor(power_avg_50s_lag20, heart_rate)]
+#ggplot(df) + geom_point(aes(heart_rate, power_avg_50s_lag20)) + facet_wrap(~file)
 
-```{r pressure, echo=FALSE}
-plot(pressure)
+#ggplot(df[file == '25274151845_ACTIVITY.fit.csv']) + geom_line(aes(t/60, power_avg_50s_lag20)) + geom_line(aes(t/60, heart_rate), color = 'red')  + facet_wrap(~file)
+
+#MARS
+gam.model = earth(heart_rate ~ power_avg_50s + power_avg_30m + power_avg_05m, df[!is.na(power) & !is.na(heart_rate)], nfold = 10, degree = 1, glm=list(family=gaussian))
+evimp(gam.model)
+plotmo(gam.model)
+summary(gam.model)
+
+##----
+library(lightgbm)
+library(gridExtra)
+
+lgb_vars_all =  names(df)[grep("power_", names(df)) ]
+lgb_vars = c('power_avg_50s_lag20', 'power_avg_30m', 'power_avg_05s','power_avg_05m')
+
+in_sample = sample(nrow(df), 0.6*nrow(df))
+
+dfs = df[in_sample ][!is.na(power) & !is.na(heart_rate)] #unique( df$file )
+dfo = df[!in_sample][!is.na(power) & !is.na(heart_rate)]   #unique( df$file )
+
+dfs = dfs[sample.int(nrow(dfs), nrow(dfs))]
+dfo = dfo[sample.int(nrow(dfo), nrow(dfo))]
+
+dtrain <- lgb.Dataset(data.matrix(dfs[, lgb_vars , with = FALSE]), label = dfs[['heart_rate']])
+dtest  <- lgb.Dataset.create.valid(dtrain, data.matrix(dfo[, lgb_vars , with = FALSE]), label = dfo[['heart_rate']])
+
+var.monotone = rep(0, length(lgb_vars))
+mon_inc_vars = c('power_avg_50s_lag20', 'power_avg_30m', 'power_avg_05s', 'power_avg_05m')
+mon_dec_vars = c('')
+var.monotone[lgb_vars %in% mon_inc_vars]  =  1
+var.monotone[lgb_vars %in% mon_dec_vars]  = -1
+    
+my_params <- list(objective = "regression", metric = "rmse", learning_rate = 0.01, boost_from_average = TRUE, num_threads = 6,  force_row_wise = TRUE,
+                  monotone_constraints = var.monotone, early_stopping_round = 500)
+
+hr.model = lgb.train(params = my_params, data = dtrain, valids = list(test = dtest, train = dtrain),  nrounds = 2000, eval_freq = 500)
+
+test_error = as.numeric(hr.model$record_evals$test$rmse$eval) #  3.155243
+train_error = as.numeric(hr.model$record_evals$train$rmse$eval)
+ggplot(data.frame( i = seq(length(test_error)), test_error, train_error )) + geom_line( aes(i, test_error), color = 'red') + geom_line( aes(i, train_error), color = 'black')
+
+lgb_importance = lgb.importance(hr.model, percentage = TRUE)
+ggplot(lgb_importance, aes(fct_reorder(Feature,Gain), Gain)) + geom_bar(stat = 'identity') + coord_flip()
+ggplot(lgb_importance, aes(Frequency, Gain, label =Feature )) + geom_point() + geom_text()
+
+df[, heart_rate_pred := predict(hr.model, data.matrix(.SD)), .SDcol = lgb_vars]
+ggplot(df) + geom_line(aes(t/60, heart_rate_pred), color = 'red') + geom_line(aes(t/60, heart_rate)) + facet_wrap(~file)
+
+ggplot(df) + geom_line(aes(t/60, heart_rate), color = 'red') + geom_line(aes(t/60, power_avg_05s)) + facet_wrap(~file)
+ggplot(df) + geom_line(aes(t/60, heart_rate), color = 'red') + geom_line(aes(t/60, power_avg_30m)) + facet_wrap(~file)
+ggplot(df) + geom_line(aes(t/60, heart_rate), color = 'red') + geom_line(aes(t/60, power_avg_02m)) + facet_wrap(~file)
+ggplot(df) + geom_line(aes(t/60, heart_rate), color = 'red') + geom_line(aes(t/60, power_avg_15s)) + facet_wrap(~file)
+
+plot_profile(df$heart_rate_pred, df$heart_rate, df$t, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$date, 30)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$file, 30)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_03s, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_15s - df$power_avg_03s, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_03s - df$power_avg_50s, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_05s, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_15s, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_01m, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_05s_lag20, 100)
+plot_profile(df$heart_rate_pred, df$heart_rate, df$power_avg_05s, 100)
+
+plots = llply(lgb_vars_all, function(var_name) { #lgb_vars
+  print(var_name)
+    p = plot_profile(df$heart_rate_pred,  df$heart_rate, df[[var_name]], bucket_count = 100, error_band = 'norm') + ggtitle(var_name) +  theme(title =element_text(size=8))
+    return( ggplotGrob(p) )
+  })
+marrangeGrob(plots, nrow = 5, ncol = 4, top = NULL)
+
+#partial plots --------- 
+pdp_index = sample.int(nrow(df), 1000)
+data_mat = data.matrix(df[pdp_index,lgb_vars, with = FALSE])
+
+plots = llply(lgb_importance$Feature, function(my_var){
+  df_plot = partialPlot(hr.model, data_mat, xname = my_var, n.pt = 100)
+  ggplot(df_plot, aes(x, y )) + geom_line() + 
+    geom_rug(data = df[pdp_index, my_var, with = FALSE], aes(x=.data[[my_var]]), sides = 'b', alpha = 0.2, size = 0.5, inherit.aes = FALSE) + 
+    ggtitle(my_var) + xlab(my_var) + ylab('HR')
+})
+marrangeGrob(plots, nrow = 2, ncol = 2, top = NULL)
+ 
+
+#ggplot(df) + geom_line(aes(t/60, power_avg)) +  geom_line(aes(t/60, heart_rate))
+ggplot(df[t>60], aes(power_avg_50s, heart_rate)) + geom_point(alpha = 0.6) + geom_smooth(span = 0.5, color = 'red', se = FALSE, method = 'loess')+ facet_wrap(~file, scales = 'free')
+
+ggplot(df[t>60], aes(power, group = file, color = file)) + stat_ecdf()
+ggplot(df[t>60], aes(power, group = file, color = file)) + geom_density(adjust = 0.5)
+
+
+res = ldply(seq(60,  1200, 30), function(my_lag){
+    exp_a = exp(-log(2)/my_lag)
+  #df[, power_avg   := rollmeanr(power, k = my_lag, na.pad = TRUE)]
+  df[order(t), power_avg   := ewma(power, exp_a)]
+  gam.model = gam(heart_rate ~ s(power_avg), df[t>60], family=gaussian)
+  df[, heart_rate_pred := predict(gam.model, .SD) ]
+  data.frame(r2 = summary(lm(heart_rate ~ heart_rate_pred, df[t>60]))$r.squared, lag = my_lag, exp_a)
+})
+setDT(res)
+res[r2 == max(r2)]
+ggplotly(ggplot(res, aes(lag, r2)) + geom_point())
+
+ggplot(df, aes(heart_rate, power_avg)) + geom_point()
 ```
+
 
 Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.

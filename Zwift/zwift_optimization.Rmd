@@ -122,9 +122,8 @@ objective_function(power_v, power_lut) #598 sec
 
 
 #approx(c(0, 10), c(250, 100), power_v, rule=2)$y
-
-objective_function(c(0, 20), c(200, 200)) #flat 200W 710 sec
-objective_function(c(0, 20), c(220, 220)) #flat 220W 710 sec
+objective_function(c(0, 20), c(1, 1)) #flat 200W 710 sec
+objective_function(c(0, 20), c(1.1, 1.1)) #flat 220W 710 sec
 objective_function(c(0, 10), c(250, 100)) #667.346504 with 200W average
 
 plot(power_v * mph, 3.633647e+00 * power_lut * 200)
@@ -160,6 +159,354 @@ df_res = ldply(seq(10), function(i){
 })
 setDT(df_res)
 df_res[order(V3)]
+
+```
+
+
+## AI Bike Power optimization 
+m = 88.33416, c_roll = 0.0020, c_drag = 0.3152741
+```{r ai_bike_power_optimization, echo=FALSE, eval = FALSE}
+
+
+library(data.table)
+library(ggplot2)
+
+# ============================================================
+# 1. PARAMETERS
+# ============================================================
+
+bike <- list(
+  m = 87.61159,
+  c_roll = 0.0025,
+  c_drag = 0.3086613,
+  g = 9.81,
+  rho_air = 1.225,
+  efficiency = 0.975
+)
+
+mph <- 3.6 / 1.60934
+
+# ============================================================
+# 2. ROUTE
+# ============================================================
+
+hump <- function(x, x1, x2, x3, x4, grade) {
+
+  y <- numeric(length(x))
+
+  i <- x > x1 & x <= x2
+  y[i] <- (x[i] - x1) * grade
+
+  i <- x > x2 & x <= x3
+  y[i] <- (x2 - x1) * grade
+
+  i <- x > x3 & x <= x4
+  y[i] <- (x2 - x1) * grade -
+    (x[i] - x3) * grade
+
+  y
+}
+
+df_sim <- data.table(distance = seq(0, 6000, by = 1))
+
+df_sim[, altitude := hump(
+  distance, 1000, 2000, 3000, 4000, 0.05
+)]
+
+grade <- diff(df_sim$altitude) / diff(df_sim$distance)
+
+df_sim[, grade_tan := c(grade, tail(grade, 1))]
+
+# ============================================================
+# 3. DIRECT SPATIAL SIMULATION
+# ============================================================
+
+bike_ride <- function(
+    power_mult,
+    power_v,
+    power_lut,
+    v0 = 1.5,
+    dx = 2) {
+
+  power_fun <- approxfun(power_v, power_lut, rule = 2)
+
+  x_grid <- seq(0, max(df_sim$distance), by = dx)
+
+  if (tail(x_grid, 1) < max(df_sim$distance)) {
+    x_grid <- c(x_grid, max(df_sim$distance))
+  }
+
+  n <- length(x_grid)
+
+  v <- numeric(n)
+  t <- numeric(n)
+  E <- numeric(n)
+  P <- numeric(n)
+
+  v[1] <- v0
+
+  for (i in seq_len(n - 1)) {
+
+    ds <- x_grid[i + 1] - x_grid[i]
+
+    grade <- approx(
+      df_sim$distance,
+      df_sim$grade_tan,
+      x_grid[i] + ds / 2,
+      rule = 2
+    )$y
+
+    sin_a <- grade / sqrt(1 + grade^2)
+    cos_a <- 1 / sqrt(1 + grade^2)
+
+    F_roll <- bike$m * bike$g * bike$c_roll * cos_a
+    F_grade <- bike$m * bike$g * sin_a
+
+    # Solve endpoint velocity iteratively
+    v_next <- v[i]
+
+    for (j in 1:30) {
+
+      v_avg <- (v[i] + v_next) / 2
+
+      if (v_avg <= 0.1) {
+        stop("Bicycle stalled")
+      }
+
+      power <- 200 * power_mult * power_fun(v_avg)
+
+      F_drag <- 0.5 * bike$rho_air *
+        bike$c_drag * v_avg^2
+
+      F_total <- F_roll + F_grade + F_drag
+
+      acceleration <- (
+        bike$efficiency * power / v_avg - F_total
+      ) / bike$m
+
+      v_new_sq <- v[i]^2 + 2 * acceleration * ds
+
+      if (!is.finite(v_new_sq) || v_new_sq <= 0.01) {
+        stop("Insufficient power to complete segment")
+      }
+
+      v_new <- sqrt(v_new_sq)
+
+      if (abs(v_new - v_next) < 1e-8) {
+        v_next <- v_new
+        break
+      }
+
+      v_next <- 0.5 * (v_next + v_new)
+    }
+
+    v_avg <- (v[i] + v_next) / 2
+
+    power <- 200 * power_mult * power_fun(v_avg)
+
+    dt <- ds / v_avg
+
+    v[i + 1] <- v_next
+    t[i + 1] <- t[i] + dt
+    E[i + 1] <- E[i] + power * dt
+    P[i] <- power
+  }
+
+  P[n] <- 200 * power_mult * power_fun(v[n])
+
+  result <- data.table(
+    distance = x_grid,
+    speed = v,
+    time = t,
+    energy = E,
+    power = P
+  )
+
+  list(
+    time = t[n],
+    energy = E[n],
+    result = result
+  )
+}
+
+# ============================================================
+# 4. ENERGY-CONSTRAINED OPTIMIZATION
+# ============================================================
+
+objective_function <- function(
+    power_v,
+    power_lut,
+    target_energy,
+    v0 = 1.5,
+    dx = 2) {
+
+  ride <- function(mult) {
+    bike_ride(mult, power_v, power_lut, v0, dx)
+  }
+
+  energy_error <- function(mult) {
+
+    result <- tryCatch(
+      ride(mult),
+      error = function(e) NULL
+    )
+
+    if (is.null(result)) return(NA_real_)
+
+    energy <- result$energy
+
+    if (length(energy) != 1 ||
+        !is.finite(energy)) return(NA_real_)
+
+    energy - target_energy
+  }
+
+  # Find valid lower and upper multipliers
+  lo <- 0.1
+  hi <- 1
+
+  f_lo <- energy_error(lo)
+
+  while (!is.finite(f_lo) && lo < 10) {
+    lo <- lo * 1.5
+    f_lo <- energy_error(lo)
+  }
+
+  if (!is.finite(f_lo)) {
+    stop("Cannot find a valid lower multiplier")
+  }
+
+  f_hi <- energy_error(hi)
+
+  while ((!is.finite(f_hi) || f_hi < 0) && hi < 64) {
+    hi <- hi * 2
+    f_hi <- energy_error(hi)
+  }
+
+  if (!is.finite(f_hi) || f_lo > 0) {
+    stop("Cannot bracket energy constraint")
+  }
+
+  mult <- uniroot(
+    energy_error,
+    c(lo, hi),
+    tol = 1e-7
+  )$root
+
+  result <- ride(mult)
+
+  c(
+    time = result$time,
+    energy = result$energy,
+    power_mult = mult,
+    average_power = result$energy / result$time
+  )
+}
+
+# ============================================================
+# 5. BASELINE
+# ============================================================
+
+power_v <- c(0, 5, 8, 10, 15)
+
+baseline <- bike_ride(
+  1,
+  c(0, 20),
+  c(1, 1)
+)
+
+target_energy <- baseline$energy
+
+cat("Baseline time:", baseline$time, "sec\n")
+cat("Baseline energy:", target_energy, "J\n")
+
+# ============================================================
+# 6. OPTIMIZATION
+# ============================================================
+
+# Fix first multiplier to 1 to avoid redundant scaling
+
+objective_optim <- function(x) {
+
+  result <- tryCatch(
+    objective_function(
+      power_v,
+      c(1, x),
+      target_energy
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(result)) return(1e10)
+
+  as.numeric(result["time"])
+}
+
+fit <- optim(
+  par = rep(1, length(power_v) - 1),
+  fn = objective_optim,
+  method = "L-BFGS-B",
+  lower = rep(0.1, length(power_v) - 1),
+  upper = rep(4, length(power_v) - 1),
+  control = list(maxit = 100, trace = 1)
+)
+
+optimal_lut <- c(1, fit$par)
+
+optimal_result <- objective_function(
+  power_v,
+  optimal_lut,
+  target_energy
+)
+
+cat("\nOptimized results:\n")
+print(optimal_result)
+
+cat("Baseline:", baseline$time, "sec\n")
+cat("Optimized:", optimal_result["time"], "sec\n")
+cat(
+  "Improvement:",
+  100 * (baseline$time - optimal_result["time"]) /
+    baseline$time,
+  "%\n"
+)
+
+# ============================================================
+# 7. RECONSTRUCT AND PLOT
+# ============================================================
+
+optimal_ride <- bike_ride(
+  optimal_result["power_mult"],
+  power_v,
+  optimal_lut
+)
+
+res <- optimal_ride$result
+
+res[, speed_mph := speed * mph]
+
+ggplot(res, aes(distance, speed_mph)) +
+  geom_line() +
+  labs(x = "Distance (m)", y = "Speed (mph)") +
+  theme_minimal()
+
+ggplot(res, aes(distance, power)) +
+  geom_line() +
+  labs(x = "Distance (m)", y = "Power (W)") +
+  theme_minimal()
+
+ggplot(
+  data.table(
+    speed = power_v * mph,
+    power = 200 * optimal_result["power_mult"] * optimal_lut
+  ),
+  aes(speed, power)
+) +
+  geom_line() +
+  geom_point() +
+  labs(x = "Speed (mph)", y = "Power (W)") +
+  theme_minimal()
+
 
 ```
 

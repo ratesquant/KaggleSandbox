@@ -74,8 +74,8 @@ df = df[,.(timestamp, distance, heart_rate, altitude,  speed, power, cadence, fi
 df[order(timestamp), t:=seq(.N)-1, by = .(file)]
 df[, date :=as.Date(stri_sub(file, 1, to=10 ))]
 
-
 ```
+
 ## Report
 ```{r report, fig.width = 14, fig.height = 8, dpi =  240, warning=FALSE}
 hr_max = 180
